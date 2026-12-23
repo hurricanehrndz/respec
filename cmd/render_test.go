@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -125,5 +126,110 @@ func TestRenderFailsLoudWithoutHugo(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "hugo") {
 		t.Errorf("error should mention hugo, got: %v", err)
+	}
+}
+
+// setupOrderingStore configures a temp HOME with a store holding one repo of
+// efforts whose artifact dates exercise the repo page's ordering rules, and
+// returns the output dir to render into.
+func setupOrderingStore(t *testing.T) (out string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	repo := filepath.Join(home, "respec-store", "acme-widgets")
+	// An empty date means the file is written without a date field.
+	files := []struct{ slug, kind, date string }{
+		{"alpha-recent-activity", "research", "2026-12-01T09:00:00-05:00"},
+		{"alpha-recent-activity", "spec", "2026-12-20T10:00:00-05:00"},
+		{"alpha-recent-activity", "plan", ""},
+		{"zulu-origin-newest", "research", "2026-12-10T09:00:00-05:00"},
+		{"mike-dst-later", "spec", "2026-10-15T09:30:00-05:00"},
+		{"november-dst-earlier", "spec", "2026-10-15T10:00:00-04:00"},
+		{"bravo-tie", "spec", "2026-09-01T12:00:00-04:00"},
+		{"charlie-tie", "spec", "2026-09-01T12:00:00-04:00"},
+		{"echo-undated", "spec", ""},
+	}
+	for _, f := range files {
+		dir := filepath.Join(repo, f.slug)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fm := "---\ntitle: " + f.slug + " " + f.kind + "\nstatus: draft\n"
+		if f.date != "" {
+			fm += "date: \"" + f.date + "\"\n"
+		}
+		body := fm + "---\n" + f.slug + " " + f.kind + " body.\n"
+		if err := os.WriteFile(filepath.Join(dir, f.kind+".md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return filepath.Join(home, "out")
+}
+
+func TestRenderRepoPageOrdersEffortsByLatestActivity(t *testing.T) {
+	// The repo page promises efforts newest first by latest activity: the
+	// latest dated artifact in each effort. Directory order and the research
+	// origin date are both wrong answers, and the fixture is built so either
+	// one fails, as do string date comparison, reversed ties, and undated
+	// efforts sorting first.
+	if _, err := exec.LookPath("hugo"); err != nil {
+		t.Skip("hugo not on PATH; skipping render integration test")
+	}
+	out := setupOrderingStore(t)
+
+	runRespec(t, "render", "--out", out)
+
+	b, err := os.ReadFile(filepath.Join(out, "acme-widgets", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards := strings.Split(string(b), `<div class="effort">`)[1:]
+
+	span := func(card, class string) (string, bool) {
+		open := `<span class="` + class + `">`
+		_, rest, ok := strings.Cut(card, open)
+		if !ok {
+			return "", false
+		}
+		val, _, ok := strings.Cut(rest, "</span>")
+		return val, ok
+	}
+
+	var gotSlugs, gotDates []string
+	for _, card := range cards {
+		slug, _ := span(card, "slug")
+		gotSlugs = append(gotSlugs, slug)
+		date, ok := span(card, "date")
+		if !ok {
+			date = "<none>"
+		}
+		gotDates = append(gotDates, date)
+	}
+
+	wantSlugs := []string{
+		"alpha-recent-activity",
+		"zulu-origin-newest",
+		"mike-dst-later",
+		"november-dst-earlier",
+		"bravo-tie",
+		"charlie-tie",
+		"echo-undated",
+	}
+	wantDates := []string{
+		"Dec 20, 2026",
+		"Dec 10, 2026",
+		"Oct 15, 2026",
+		"Oct 15, 2026",
+		"Sep 1, 2026",
+		"Sep 1, 2026",
+		"<none>",
+	}
+	if !slices.Equal(gotSlugs, wantSlugs) {
+		t.Errorf("effort order mismatch:\n got: %q\nwant: %q", gotSlugs, wantSlugs)
+	}
+	if !slices.Equal(gotDates, wantDates) {
+		t.Errorf("card dates mismatch (slugs %q):\n got: %q\nwant: %q", gotSlugs, gotDates, wantDates)
 	}
 }
